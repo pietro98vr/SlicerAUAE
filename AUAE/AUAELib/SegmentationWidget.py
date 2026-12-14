@@ -173,6 +173,22 @@ class SegmentationWidget(qt.QWidget):
         # exclusive (both may be off = no cleanup). Replaces the upstream "Islands" effect.
         widget = qt.QWidget()
         form = qt.QFormLayout(widget)
+
+        # Placeholder for a future feature: metal artifact reduction (dental fillings, brackets,
+        # implants) applied to the volume before nnU-Net. Shown greyed out and never read by the
+        # pipeline until a method has been chosen and validated on the external dataset.
+        self.metalArtifactReductionCheckBox = qt.QCheckBox(widget)
+        self.metalArtifactReductionCheckBox.setChecked(False)
+        self.metalArtifactReductionCheckBox.setEnabled(False)
+        self.metalArtifactReductionCheckBox.setToolTip(
+            "Coming in a future version: reduce metal artifacts (fillings, brackets, implants) "
+            "in the volume before segmentation."
+        )
+        metalArtifactReductionLabel = qt.QLabel("Metal artifact reduction (coming soon)", widget)
+        metalArtifactReductionLabel.setEnabled(False)
+        metalArtifactReductionLabel.setToolTip(self.metalArtifactReductionCheckBox.toolTip)
+        form.addRow(metalArtifactReductionLabel, self.metalArtifactReductionCheckBox)
+
         self.removeIslandsCheckBox = qt.QCheckBox(widget)
         self.removeIslandsCheckBox.setChecked(True)
         self.removeIslandsCheckBox.setToolTip("Remove small disconnected components below a physical-volume threshold.")
@@ -218,6 +234,18 @@ class SegmentationWidget(qt.QWidget):
             "domain) instead of keeping them as two separate segments."
         )
         form.addRow("Merge external air into airway", self.mergeExternalAirCheckBox)
+
+        # Optional: run the inferior extension right away, inside the segmentation step. The
+        # airway is extended before the external air is merged, so the merged segment never
+        # extends the external air. The length is the one set under "Airway extension".
+        self.extendImmediatelyCheckBox = qt.QCheckBox(widget)
+        self.extendImmediatelyCheckBox.setChecked(False)
+        self.extendImmediatelyCheckBox.setToolTip(
+            "Apply the airway extension during segmentation, with the 'Inferior length' set under "
+            "Airway extension. The airway is extended before the external air is merged into it. "
+            "Leave off to refine the mask first and run the extension as a separate step."
+        )
+        form.addRow("Apply airway extension immediately", self.extendImmediatelyCheckBox)
 
         # Surface smoothing of the exported mesh (3D view + STL/OBJ), non-destructive.
         self.smoothingSlider = ctk.ctkSliderWidget(widget)
@@ -792,7 +820,10 @@ class SegmentationWidget(qt.QWidget):
         try:
             self.onProgressInfo("Loading inference results...")
             self._loadSegmentationResults()
-            self.onProgressInfo("Segmentation ended successfully. Refine it if needed, then run the airway extension.")
+            if self.extendImmediatelyCheckBox.checked and self.extendLengthSpinBox.value > 0:
+                self.onProgressInfo("Segmentation and airway extension ended successfully. Refine it if needed.")
+            else:
+                self.onProgressInfo("Segmentation ended successfully. Refine it if needed, then run the airway extension.")
         except RuntimeError as e:
             slicer.util.errorDisplay(e)
             self.onProgressInfo("Error loading results :\n" + str(e))
@@ -800,7 +831,7 @@ class SegmentationWidget(qt.QWidget):
             self._setApplyVisible(True)
 
     def _loadSegmentationResults(self):
-        """Load the nnU-Net result and run island cleanup only (extension is a separate step)."""
+        """Load the nnU-Net result and post-process it (the extension only if asked to run now)."""
         rawSegmentation = self.logic.loadSegmentation()
         rawSegmentation.SetName(self.getCurrentVolumeNode().GetName() + "_Segmentation")
         segmentationNode = AirwayExtension.postprocessSegmentation(
@@ -824,8 +855,14 @@ class SegmentationWidget(qt.QWidget):
         options["includeInternalAir"] = bool(self.internalAirCheckBox.checked)
         options["segmentExternalAir"] = bool(self.externalAirCheckBox.checked)
         options["mergeExternalAir"] = bool(self.mergeExternalAirCheckBox.checked)
+        # The extension runs later as its own step: it needs to know which merged voxels are
+        # external air, so that only the airway is extended.
+        options["recordMergedExternalAir"] = True
         options["smoothingFactor"] = float(self.smoothingSlider.value)
-        options["extend"] = False  # extension is an explicit, separate step
+        # The extension is normally an explicit, separate step; this option runs it right away,
+        # on the airway alone and before any merge of the external air.
+        options["extend"] = bool(self.extendImmediatelyCheckBox.checked)
+        options["lengthMm"] = float(self.extendLengthSpinBox.value)
         return options
 
     def _collectExtensionOptions(self):
@@ -837,6 +874,12 @@ class SegmentationWidget(qt.QWidget):
     @staticmethod
     def _copySegmentationResultsToExistingNode(currentSegmentation, segmentationNode):
         currentName = currentSegmentation.GetName()
+        # The copy replaces the attributes: drop the hidden merged-external-air record the node
+        # carried, unless the new result still refers to it (as after an extension).
+        AirwayExtension.discardMergedExternalAirRecord(
+            currentSegmentation,
+            keepNodeId=segmentationNode.GetAttribute(AirwayExtension.MERGED_EXTERNAL_AIR_ATTRIBUTE),
+        )
         currentSegmentation.Copy(segmentationNode)
         currentSegmentation.SetName(currentName)
         slicer.mrmlScene.RemoveNode(segmentationNode)

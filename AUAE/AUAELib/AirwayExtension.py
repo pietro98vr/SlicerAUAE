@@ -51,6 +51,13 @@ DEFAULT_MIN_EXTERNAL_AIR_MM3 = 1000.0
 # The threshold doubles as a small-island filter that drops the smaller cephalostat / head-holder
 # air bubbles sitting near the frontal sinus, before those cavities are merged into the airway.
 DEFAULT_MIN_INTERNAL_AIR_MM3 = 250.0
+# When the external air is merged into the "Airway" segment, the voxels that came from the external
+# air are recorded in a hidden labelmap whose node ID is stored in this attribute of the
+# segmentation node. The separate extension step reads it to extend the airway only: without it the
+# merged segment's terminal slice can be external air (which may sit lower than the airway) and the
+# extension would replicate that air instead of the airway.
+MERGED_EXTERNAL_AIR_ATTRIBUTE = "AUAE.mergedExternalAirNodeID"
+AIRWAY_VOLUME_ATTRIBUTE = "AUAE.airwayVolumeMm3"
 
 
 def defaultOptions():
@@ -64,6 +71,9 @@ def defaultOptions():
         "smoothingFactor": 0.0,
         "segmentExternalAir": False,
         "mergeExternalAir": False,
+        # Keep a hidden record of the merged external-air voxels, so a later, separate extension
+        # step can leave them out. Only the interactive panel needs it (batch runs extend in place).
+        "recordMergedExternalAir": False,
         "extend": False,
         "lengthMm": 100.0,
     }
@@ -136,6 +146,7 @@ def postprocessSegmentation(segmentationNode, volumeNode, options, log=None):
         # replicates the airway's terminal slice, never the external air (which can sit lower).
         ijkToRAS = baseIJKToRAS
         merged = external is not None and bool(options["mergeExternalAir"])
+        mergedExternalRecord = external if merged and options["recordMergedExternalAir"] else None
         if options["extend"] and float(options["lengthMm"]) > 0:
             airway, ijkToRAS, padInfo = extendBinaryArray(airway, labelmapNode, float(options["lengthMm"]), log)
             if merged:
@@ -146,7 +157,9 @@ def postprocessSegmentation(segmentationNode, volumeNode, options, log=None):
             _log(log, "External air merged into the airway segment.")
 
         node = _buildAirwaySegmentation(airway, ijkToRAS, segmentationNode.GetName())
-        node.SetAttribute("AUAE.airwayVolumeMm3", "%.1f" % airwayVolumeMm3)
+        node.SetAttribute(AIRWAY_VOLUME_ATTRIBUTE, "%.1f" % airwayVolumeMm3)
+        if mergedExternalRecord is not None:
+            _recordMergedExternalAir(node, mergedExternalRecord, baseIJKToRAS)
         if external is not None:
             # Separate segment: import on the original (unextended) grid; Slicer resamples it
             # into the node's shared geometry.
@@ -164,40 +177,121 @@ def extendSegmentation(segmentationNode, volumeNode, options, log=None):
     and refines a segmentation, then runs the extension on it. No island cleanup happens here,
     so any manual edits are preserved. Returns a new segmentation node carrying the extended
     "Airway" segment.
+
+    Only the airway is extended. A separate "External air (face)" segment is carried over
+    unchanged as its own segment; external air merged into the airway segment (recorded by
+    postprocessSegmentation) is set aside before the extension and unioned back afterwards, so in
+    both cases the terminal slice that gets replicated is the airway's, never the external air's.
     """
     options = {**defaultOptions(), **(options or {})}
     lengthMm = float(options["lengthMm"])
     if lengthMm <= 0:
         raise RuntimeError("Set an extension length greater than 0 mm.")
 
+    segmentation = segmentationNode.GetSegmentation()
+    externalId = segmentation.GetSegmentIdBySegmentName(EXTERNAL_AIR_SEGMENT_NAME) or None
+    airwayIds = [sid for sid in _segmentIds(segmentation) if sid != externalId]
+    if not airwayIds:
+        raise RuntimeError("The segmentation has no airway segment to extend.")
+
     labelmapNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLLabelMapVolumeNode", "airway_tmp_labelmap")
     try:
-        airway = _exportBinaryMask(segmentationNode, volumeNode, labelmapNode)
-        airway, ijkToRAS, _padInfo = extendBinaryArray(airway, labelmapNode, lengthMm, log)
+        external = None
+        if externalId:
+            external = _exportBinaryMask(segmentationNode, volumeNode, labelmapNode, [externalId], allowEmpty=True)
+        airway = _exportBinaryMask(segmentationNode, volumeNode, labelmapNode, airwayIds)
+        baseIJKToRAS = volumeIJKToRASArray(labelmapNode)
+
+        # External air merged into the airway segment: keep it out of the extension.
+        mergedExternal = None
+        record = _mergedExternalAirRecord(segmentationNode, airway.shape, baseIJKToRAS, log)
+        if record is not None:
+            mergedExternal = airway & record
+            airway = airway & ~record
+            if not airway.any():
+                raise RuntimeError("The airway segment holds only external air; nothing to extend.")
+            _log(log, "Extension: the merged external air is left out; only the airway is extended.")
+
+        airway, ijkToRAS, padInfo = extendBinaryArray(airway, labelmapNode, lengthMm, log)
+        if mergedExternal is not None and mergedExternal.any():
+            airway = (airway > 0) | _padCompanionToExtendedGrid(mergedExternal, padInfo)
+
         node = _buildAirwaySegmentation(airway, ijkToRAS, segmentationNode.GetName())
+        for attribute in (AIRWAY_VOLUME_ATTRIBUTE, MERGED_EXTERNAL_AIR_ATTRIBUTE):
+            value = segmentationNode.GetAttribute(attribute)
+            if value:
+                node.SetAttribute(attribute, value)
+        if external is not None and external.any():
+            # Unchanged, as its own segment, on the original grid (Slicer resamples it into
+            # the extended geometry of the node).
+            _addExternalAirSegment(node, external, baseIJKToRAS, log)
         applySurfaceSmoothing(node, options["smoothingFactor"])
         return node
     finally:
         slicer.mrmlScene.RemoveNode(labelmapNode)
 
 
-def _exportBinaryMask(segmentationNode, volumeNode, labelmapNode):
-    """Export every segment of a segmentation to labelmapNode and return it as a boolean array.
+def _exportBinaryMask(segmentationNode, volumeNode, labelmapNode, segmentIds=None, allowEmpty=False):
+    """Export segments of a segmentation to labelmapNode and return them as one boolean array.
 
-    The export uses the reference (volume) geometry, so the full slice stack is available for
-    the extension and the mask lines up voxel for voxel with the grey-level volume.
+    segmentIds selects the segments (all of them when None). The export uses the reference
+    (volume) geometry, so the full slice stack is available for the extension and the mask lines
+    up voxel for voxel with the grey-level volume.
     """
     if volumeNode is not None:
         segmentationNode.SetReferenceImageGeometryParameterFromVolumeNode(volumeNode)
-    exported = slicer.modules.segmentations.logic().ExportAllSegmentsToLabelmapNode(
-        segmentationNode, labelmapNode, slicer.vtkSegmentation.EXTENT_REFERENCE_GEOMETRY
-    )
+    logic = slicer.modules.segmentations.logic()
+    if segmentIds is None:
+        exported = logic.ExportAllSegmentsToLabelmapNode(
+            segmentationNode, labelmapNode, slicer.vtkSegmentation.EXTENT_REFERENCE_GEOMETRY
+        )
+    else:
+        ids = vtk.vtkStringArray()
+        for segmentId in segmentIds:
+            ids.InsertNextValue(segmentId)
+        exported = logic.ExportSegmentsToLabelmapNode(
+            segmentationNode, ids, labelmapNode, volumeNode, slicer.vtkSegmentation.EXTENT_REFERENCE_GEOMETRY
+        )
     if exported is False:
         raise RuntimeError("Could not export the segmentation to a labelmap.")
     mask = slicer.util.arrayFromVolume(labelmapNode) > 0
-    if not mask.any():
+    if not mask.any() and not allowEmpty:
         raise RuntimeError("The segmentation is empty; nothing to process.")
     return mask
+
+
+def _recordMergedExternalAir(segmentationNode, externalMask, ijkToRAS):
+    """Remember which voxels of a merged airway segment are external air (hidden labelmap)."""
+    recordNode = slicer.util.addVolumeFromArray(
+        np.asarray(externalMask, dtype=np.uint8), ijkToRAS=ijkToRAS,
+        name=segmentationNode.GetName() + "_merged_external_air",
+        nodeClassName="vtkMRMLLabelMapVolumeNode",
+    )
+    recordNode.SetHideFromEditors(True)
+    segmentationNode.SetAttribute(MERGED_EXTERNAL_AIR_ATTRIBUTE, recordNode.GetID())
+
+
+def _mergedExternalAirRecord(segmentationNode, shape, ijkToRAS, log=None):
+    """The recorded merged external-air mask on the given grid, or None if there is none."""
+    nodeId = segmentationNode.GetAttribute(MERGED_EXTERNAL_AIR_ATTRIBUTE)
+    recordNode = slicer.mrmlScene.GetNodeByID(nodeId) if nodeId else None
+    if recordNode is None:
+        return None
+    record = slicer.util.arrayFromVolume(recordNode) > 0
+    if record.shape != tuple(shape) or not np.allclose(volumeIJKToRASArray(recordNode), ijkToRAS, atol=1e-4):
+        _log(log, "Extension: the merged external-air record does not match the volume grid; ignored.")
+        return None
+    return record
+
+
+def discardMergedExternalAirRecord(segmentationNode, keepNodeId=None):
+    """Remove the hidden merged external-air labelmap of a segmentation node, unless it is keepNodeId."""
+    nodeId = segmentationNode.GetAttribute(MERGED_EXTERNAL_AIR_ATTRIBUTE)
+    if not nodeId or nodeId == keepNodeId:
+        return
+    recordNode = slicer.mrmlScene.GetNodeByID(nodeId)
+    if recordNode is not None:
+        slicer.mrmlScene.RemoveNode(recordNode)
 
 
 def _importMaskAsSegment(segmentationNode, mask, ijkToRAS, name, color, opacity3D):

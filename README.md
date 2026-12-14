@@ -117,7 +117,11 @@ lumen, and Closing fills small holes. The edits survive the next step.
 
 **Airway extension** lengthens the mask towards the neck by the number of millimetres you set.
 The direction is always inferior. **Run airway extension** applies it to the selected
-segmentation in place.
+segmentation in place. Only the airway is extended. A separate external-air segment is kept as
+it is, and external air merged into the airway is left out of the extension and then put back.
+To extend during segmentation instead, tick **Apply airway extension immediately** under
+Post-processing: the airway is extended by the *Inferior length* before the external air is
+merged into it.
 
 ### 4. Export
 
@@ -403,7 +407,9 @@ come from opposite sides of the same envelope, a frontal sinus cannot end up in 
 The extension repeats the last slice of the airway towards the neck, first inside the
 scanned volume and then beyond it. It is applied to the airway alone. When the external air is
 merged, it is added afterwards on the enlarged grid, so the extension never repeats the external
-air, which can sit lower in the scan.
+air, which can sit lower in the scan. The separate **Run airway extension** step follows the same
+rule: when the air was merged at segmentation time, a hidden labelmap records which voxels of the
+merged segment are external air, and those voxels are set aside before the extension.
 
 <details>
 <summary>Code map</summary>

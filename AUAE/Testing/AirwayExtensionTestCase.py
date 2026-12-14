@@ -120,6 +120,123 @@ def test_extension_returns_pad_info_and_merges_airway_only():
         slicer.mrmlScene.RemoveNode(volumeNode)
 
 
+def _airwayAndLowerExternalAir():
+    """Airway ending at K = 15 and an 'external air' block reaching further down, to K = 3."""
+    shape = (40, 40, 40)
+    airway = np.zeros(shape, bool)
+    airway[15:35, 18:22, 18:22] = True
+    external = np.zeros(shape, bool)
+    external[3:30, 30:38, 10:30] = True          # anterior, lower than the airway
+    return airway, external
+
+
+def _extendedMask(node, volumeNode):
+    """Export every segment of node as one mask on its own (extended) grid; also the segment names."""
+    import slicer
+    segmentation = node.GetSegmentation()
+    names = [segmentation.GetNthSegment(i).GetName() for i in range(segmentation.GetNumberOfSegments())]
+    labelmap = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLLabelMapVolumeNode", "auae_test_out")
+    try:
+        slicer.modules.segmentations.logic().ExportAllSegmentsToLabelmapNode(
+            node, labelmap, slicer.vtkSegmentation.EXTENT_UNION_OF_SEGMENTS
+        )
+        return slicer.util.arrayFromVolume(labelmap) > 0, AE.volumeIJKToRASArray(labelmap), names
+    finally:
+        slicer.mrmlScene.RemoveNode(labelmap)
+
+
+def _rasS(ijkToRAS, k):
+    return float((ijkToRAS @ np.array([0.0, 0.0, float(k), 1.0]))[2])
+
+
+def test_extension_of_merged_segment_extends_the_airway_only():
+    import slicer
+    volumeNode = _makeVolumeNode((40, 40, 40), SPACING)
+    nodes = [volumeNode]
+    try:
+        airway, external = _airwayAndLowerExternalAir()
+        ijk = AE.volumeIJKToRASArray(volumeNode)
+        merged = AE._buildAirwaySegmentation(airway | external, ijk, "auae_test_merged")
+        nodes.append(merged)
+        AE._recordMergedExternalAir(merged, external, ijk)
+        nodes.append(slicer.mrmlScene.GetNodeByID(merged.GetAttribute(AE.MERGED_EXTERNAL_AIR_ATTRIBUTE)))
+
+        extended = AE.extendSegmentation(merged, volumeNode, {"lengthMm": 10.0})  # 20 slices
+        nodes.append(extended)
+        mask, outIJK, names = _extendedMask(extended, volumeNode)
+        assert names == [AE.AIRWAY_SEGMENT_NAME]
+        assert extended.GetAttribute(AE.MERGED_EXTERNAL_AIR_ATTRIBUTE)  # a later re-run still knows
+
+        # Below the external air (S < its bottom), only the airway cross-section may appear.
+        externalBottomS = _rasS(ijk, 3)
+        below = [k for k in range(mask.shape[0]) if _rasS(outIJK, k) < externalBottomS - 1e-6]
+        assert below, "the extension should reach below the external air"
+        for k in below:
+            # The 4x4 airway section; replicating the merged edge slice would give the 8x20 air block.
+            # (The export is cropped to the segments' extent, so only counts are compared here.)
+            assert mask[k].sum() == 16
+    finally:
+        for node in nodes:
+            if node is not None:
+                slicer.mrmlScene.RemoveNode(node)
+
+
+def test_extension_keeps_a_separate_external_air_segment_unchanged():
+    import slicer
+    volumeNode = _makeVolumeNode((40, 40, 40), SPACING)
+    nodes = [volumeNode]
+    try:
+        airway, external = _airwayAndLowerExternalAir()
+        ijk = AE.volumeIJKToRASArray(volumeNode)
+        node = AE._buildAirwaySegmentation(airway, ijk, "auae_test_separate")
+        nodes.append(node)
+        AE._addExternalAirSegment(node, external, ijk)
+
+        extended = AE.extendSegmentation(node, volumeNode, {"lengthMm": 10.0})
+        nodes.append(extended)
+        _mask, _ijk, names = _extendedMask(extended, volumeNode)
+        assert names == [AE.AIRWAY_SEGMENT_NAME, AE.EXTERNAL_AIR_SEGMENT_NAME]
+        segmentation = extended.GetSegmentation()
+        externalId = segmentation.GetSegmentIdBySegmentName(AE.EXTERNAL_AIR_SEGMENT_NAME)
+        airwayId = segmentation.GetSegmentIdBySegmentName(AE.AIRWAY_SEGMENT_NAME)
+        externalOut = slicer.util.arrayFromSegmentBinaryLabelmap(extended, externalId, volumeNode) > 0
+        airwayOut = slicer.util.arrayFromSegmentBinaryLabelmap(extended, airwayId, volumeNode) > 0
+        assert np.array_equal(externalOut, external)  # the external air is carried over as is
+        assert airwayOut[5:15, 18:22, 18:22].all()    # the airway filled the in-FOV gap below K = 15
+        assert not airwayOut[:, 30:38].any()          # and never took in the external air
+    finally:
+        for node in nodes:
+            slicer.mrmlScene.RemoveNode(node)
+
+
+def test_immediate_extension_with_merged_external_air_extends_the_airway_only():
+    """'Apply airway extension immediately': extend first, then merge the external air."""
+    import slicer
+    vol, airway, _sinus, _bubble = _phantom()
+    volumeNode = _makeVolumeNode(vol.shape, SPACING)
+    slicer.util.updateVolumeFromArray(volumeNode, vol)
+    nodes = [volumeNode]
+    try:
+        ijk = AE.volumeIJKToRASArray(volumeNode)
+        raw = AE._buildAirwaySegmentation(airway, ijk, "auae_test_raw")
+        nodes.append(raw)
+        options = {"segmentExternalAir": True, "mergeExternalAir": True, "extend": True, "lengthMm": 10.0}
+        result = AE.postprocessSegmentation(raw, volumeNode, options)
+        nodes.append(result)
+        mask, outIJK, names = _extendedMask(result, volumeNode)
+        assert names == [AE.AIRWAY_SEGMENT_NAME]
+        assert mask.sum() > airway.sum() + 20 * 36    # the external air really was merged in
+        # The external air reaches the bottom of the scan (K = 0) in this phantom: in the slices
+        # added beyond it, only the 6x6 airway section may appear.
+        beyond = [k for k in range(mask.shape[0]) if _rasS(outIJK, k) < _rasS(ijk, 0) - 1e-6]
+        assert beyond, "the extension should go past the scanned volume"
+        for k in beyond:
+            assert mask[k].sum() == 36
+    finally:
+        for node in nodes:
+            slicer.mrmlScene.RemoveNode(node)
+
+
 def test_remove_small_islands_and_keep_largest():
     a = np.zeros((20, 20, 20), np.uint8)
     a[2:10, 2:10, 2:10] = 1                       # big component
