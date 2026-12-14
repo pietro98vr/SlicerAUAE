@@ -53,11 +53,13 @@ AUAE is not in the Slicer Extensions Manager. It is installed from this reposito
 
 1. Install Slicer 5.10 from https://download.slicer.org.
 2. In `View > Extensions Manager`, install **NNUNet** and restart Slicer.
-3. Get the code, with `git clone https://github.com/pietro98vr/SlicerAUAE.git` or with
-   `Code > Download ZIP` on GitHub.
-4. In `Edit > Application settings > Modules`, add the folder `<repository>/AUAE` to
-   *Additional module paths* and restart. The Extension Wizard works as well:
-   `Developer Tools > Extension Wizard > Select Extension`, then pick the repository root.
+3. Download `SlicerAUAE-<version>.zip` from the
+   [latest release](https://github.com/pietro98vr/SlicerAUAE/releases/latest) and unzip it, or
+   clone the repository with `git clone https://github.com/pietro98vr/SlicerAUAE.git`.
+4. In `Developer Tools > Extension Wizard`, click **Select Extension** and pick the unzipped
+   `SlicerAUAE` folder (the one that holds `CMakeLists.txt`). Accept when Slicer asks to load
+   the module. Adding `<folder>/AUAE` to *Additional module paths* in
+   `Edit > Application settings > Modules` works as well.
 5. Open `Modules > Segmentation > Automatic Upper Airways Extension (AUAE)`, expand
    **Dependencies & CUDA** and click **Install dependencies**.
 
